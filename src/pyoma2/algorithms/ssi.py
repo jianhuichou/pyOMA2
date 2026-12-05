@@ -15,47 +15,58 @@ import typing
 import numpy as np
 from scipy import signal, stats
 from tqdm import trange
+from typing_extensions import TypeVar
 
-from pyoma2.algorithms.base import BaseAlgorithm
+from pyoma2._optional import require
+from pyoma2.algorithms.base import BaseAlgorithm, MultiSetupData, SingleSetupData
 from pyoma2.algorithms.data.mpe_params import SSIMPEParams
 from pyoma2.algorithms.data.result import ClusteringResult, SSIResult
 from pyoma2.algorithms.data.run_params import Clustering, FDDRunParams, SSIRunParams
-from pyoma2.functions import clus, fdd, gen, plot, ssi
-from pyoma2.support.sel_from_plot import SelFromPlot
+from pyoma2.functions import clus, fdd, gen, ssi
 
 logger = logging.getLogger(__name__)
 
+T_SSI_Data = TypeVar(
+    "T_SSI_Data", SingleSetupData, MultiSetupData, default=SingleSetupData
+)
+
 
 # =============================================================================
-# SINGLE SETUP
+# SHARED IMPLEMENTATION (generic in data)
 # =============================================================================
-# (REF)DATA-DRIVEN STOCHASTIC SUBSPACE IDENTIFICATION
-class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[float]]):
+class _SSIBase(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, T_SSI_Data]):
     """
-    Perform Stochastic Subspace Identification (SSI) on single-setup measurement data.
+    Shared SSI implementation parameterized by setup data shape.
 
-    This class implements the SSI-ref algorithm to identify system modal
-    parameters (natural frequencies, damping ratios, mode shapes, etc.) from a single
-    setup experiment. It estimates the state-space matrices, constructs Hankel matrices,
-    computes poles, applies hard and soft criteria, and optionally estimates the power
-    spectral density.
-
-    Attributes
-    ----------
-    RunParamCls : Type[SSIRunParams]
-        Class for algorithm run parameters.
-    MPEParamCls : Type[SSIMPEParams]
-        Class for modal parameter extraction parameters.
-    ResultCls : Type[SSIResult]
-        Class for storing algorithm results.
-    method : Literal["dat", "cov", "cov_R", "IOcov"]
-        Default SSI method. Set to 'cov' by default.
+    Public single-setup ``SSI`` locks data to ``SingleSetupData``; ``SSI_MS`` uses
+    ``MultiSetupData``. Keeping the public single-setup class non-generic in data
+    prevents context-sensitive inference from treating ``SSI()`` as multi-setup.
     """
 
     RunParamCls = SSIRunParams
     MPEParamCls = SSIMPEParams
     ResultCls = SSIResult
     method: typing.Literal["dat", "cov", "cov_R", "IOcov"] = "cov"
+    freq: typing.Optional[np.ndarray] = None
+    Sy: typing.Optional[np.ndarray] = None
+    G: list[np.ndarray] | None = None
+    _spectrum_run_params: typing.Optional[FDDRunParams] = None
+
+    def _invalidate_data_state(self) -> None:
+        """Clear SSI results and spectrum / state-space caches bound to the old data."""
+        super()._invalidate_data_state()
+        self.freq = None
+        self.Sy = None
+        self.G = None
+
+    def _resolve_spectrum_params(
+        self, run_params: typing.Optional[FDDRunParams] = None
+    ) -> FDDRunParams:
+        """Return spectrum params, remembering the last explicit configuration."""
+        if run_params is None:
+            run_params = self._spectrum_run_params or FDDRunParams()
+        self._spectrum_run_params = run_params
+        return run_params
 
     def run(self) -> SSIResult:
         """
@@ -103,20 +114,9 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
 
         # Estimate spectrum (PSD) if requested
         if self.run_params.spetrum is True:
-            if self.run_params.fdd_run_params is not None:
-                fdd_run_params = self.run_params.fdd_run_params
-            else:
-                fdd_run_params = FDDRunParams()  # Use default FDD parameters
-            self.freq, self.Sy = fdd.SD_est(
-                Y,
-                Yref,
-                self.dt,
-                fdd_run_params.nxseg,
-                fdd_run_params.method_SD,
-                fdd_run_params.pov,
-            )
+            self.est_spectrum(self.run_params.fdd_run_params)
 
-        # Build Hankel matrix H and time vector T
+        # Build Hankel matrix H and uncertainty estimates T
         H, T = ssi.build_hank(
             Y=Y, Yref=Yref, br=br, method=method_hank, calc_unc=calc_unc, nb=nb, U=U
         )
@@ -199,7 +199,9 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
         """
         Estimate the power spectral density (PSD) of the measurement data using FDD.
 
-        If run_params is not provided, default FDD parameters (FDDRunParams()) are used.
+        If run_params is omitted, the last configuration passed to this method
+        is reused; if none has been stored yet, default FDD parameters
+        (``FDDRunParams()``) are used.
 
         Parameters
         ----------
@@ -213,10 +215,12 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
         Notes
         -----
         The computed frequency vector (self.freq) and spectral matrix (self.Sy) are stored
-        as attributes of the algorithm instance.
+        as attributes of the algorithm instance. The configuration is retained
+        across data invalidation so ``plot_stab(spectrum=True)`` can re-estimate
+        after preprocessing without falling back to defaults that may be invalid
+        for the new record length.
         """
-        if run_params is None:
-            run_params = FDDRunParams()
+        run_params = self._resolve_spectrum_params(run_params)
 
         Y = self.data.T
         Yref = Y[self.run_params.ref_ind, :] if self.run_params.ref_ind is not None else Y
@@ -262,6 +266,7 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
         ValueError
             If spectrum (self.Sy) or result (self.result) is not available.
         """
+        plot = require("pyoma2.functions.plot", "plot")
         if self.Sy is None:
             raise ValueError("Spectrum not estimated. Call est_spectrum() first.")
         if self.result is None:
@@ -769,6 +774,7 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
         AttributeError
             If the specified clustering name does not exist.
         """
+        plot = require("pyoma2.functions.plot", "plot")
         if name == "all":
             if not self.result.clustering_results:
                 raise ValueError("No clustering results available.")
@@ -836,6 +842,7 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
         AttributeError
             If the specified clustering name does not exist.
         """
+        plot = require("pyoma2.functions.plot", "plot")
         if name == "all":
             if not self.result.clustering_results:
                 raise ValueError("No clustering results available.")
@@ -923,6 +930,7 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
         AttributeError
             If the specified clustering name does not exist.
         """
+        plot = require("pyoma2.functions.plot", "plot")
         if name == "all":
             if not self.result.clustering_results:
                 raise ValueError("No clustering results available.")
@@ -989,6 +997,7 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
         AttributeError
             If the specified clustering name does not exist.
         """
+        plot = require("pyoma2.functions.plot", "plot")
         if name == "all":
             if not self.result.clustering_results:
                 raise ValueError("No clustering results available.")
@@ -1139,6 +1148,7 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
         Phi_pol_std = self.result.Phi_poles_std
 
         # Launch interactive frequency selection
+        SelFromPlot = require("pyoma2.support.sel_from_plot", "plot").SelFromPlot
         SFP = SelFromPlot(algo=self, freqlim=freqlim, plot="SSI")
         sel_freq = SFP.result[0]
         order = SFP.result[1]
@@ -1208,6 +1218,7 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
         ValueError
             If the SSI algorithm has not been run (self.result is None).
         """
+        plot = require("pyoma2.functions.plot", "plot")
         if self.result is None:
             raise ValueError("Run SSI algorithm first (call run()).")
 
@@ -1226,11 +1237,14 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
         )
 
         if spectrum:
-            if not hasattr(self, "Sy"):
+            if getattr(self, "Sy", None) is None:
                 self.est_spectrum()
             Sval, _ = fdd.SD_svalsvec(self.Sy)
             ax2 = ax.twinx()
-            fig, ax = plot.CMIF_plot(Sval, self.freq, ax=ax2, freqlim=freqlim, nSv=nSv)
+            plot.CMIF_plot(Sval, self.freq, ax=ax2, freqlim=freqlim, nSv=nSv)
+            # Re-apply tight_layout: the twin axis adds a right-hand y-axis that
+            # the earlier tight_layout (inside stab_plot) did not account for.
+            fig.tight_layout()
 
         return fig, ax
 
@@ -1268,6 +1282,7 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
         ValueError
             If the SSI algorithm has not been run (self.result is None).
         """
+        plot = require("pyoma2.functions.plot", "plot")
         if self.result is None:
             raise ValueError("Run SSI algorithm first (call run()).")
 
@@ -1304,6 +1319,7 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
         ValueError
             If the SSI algorithm has not been run (self.result is None).
         """
+        plot = require("pyoma2.functions.plot", "plot")
         if self.result is None:
             raise ValueError("Run SSI algorithm first (call run()).")
         if iter_n is None:
@@ -1314,10 +1330,38 @@ class SSI(BaseAlgorithm[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[f
 
 
 # =============================================================================
+# SINGLE SETUP
+# =============================================================================
+class SSI(_SSIBase[SingleSetupData]):
+    """
+    Perform Stochastic Subspace Identification (SSI) on single-setup measurement data.
+
+    This class implements the SSI-ref algorithm to identify system modal
+    parameters (natural frequencies, damping ratios, mode shapes, etc.) from a single
+    setup experiment. It estimates the state-space matrices, constructs Hankel matrices,
+    computes poles, applies hard and soft criteria, and optionally estimates the power
+    spectral density.
+
+    Attributes
+    ----------
+    RunParamCls : Type[SSIRunParams]
+        Class for algorithm run parameters.
+    MPEParamCls : Type[SSIMPEParams]
+        Class for modal parameter extraction parameters.
+    ResultCls : Type[SSIResult]
+        Class for storing algorithm results.
+    method : Literal["dat", "cov", "cov_R", "IOcov"]
+        Default SSI method. Set to 'cov' by default.
+    """
+
+    method: typing.Literal["dat", "cov", "cov_R", "IOcov"] = "cov"
+
+
+# =============================================================================
 # MULTISETUP
 # =============================================================================
 # (REF) STOCHASTIC SUBSPACE IDENTIFICATION
-class SSI_MS(SSI[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[dict]]):
+class SSI_MS(_SSIBase[MultiSetupData]):
     """
     Perform Stochastic Subspace Identification (SSI) on multi-setup measurement data.
 
@@ -1325,7 +1369,9 @@ class SSI_MS(SSI[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[dict]]):
     setups (e.g., moving and reference sensors). Builds combined observability, state,
     and output matrices across setups and identifies global poles.
 
-    Inherits methods and attributes from SSI, overriding run() to accommodate multi-setup data.
+    Typed as a sibling of ``SSI`` (via ``_SSIBase[MultiSetupData]``) so
+    ``SSI()`` cannot be context-inferred as multi-setup. At runtime it remains
+    a subclass of ``SSI``.
 
     Attributes
     ----------
@@ -1437,7 +1483,9 @@ class SSI_MS(SSI[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[dict]]):
         """
         Estimate the power spectral density (PSD) of the measurement data using FDD.
 
-        If run_params is not provided, default FDD parameters (FDDRunParams()) are used.
+        If run_params is omitted, the last configuration passed to this method
+        is reused; if none has been stored yet, default FDD parameters
+        (``FDDRunParams()``) are used.
 
         Parameters
         ----------
@@ -1451,10 +1499,11 @@ class SSI_MS(SSI[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[dict]]):
         Notes
         -----
         The computed frequency vector (self.freq) and spectral matrix (self.Sy) are stored
-        as attributes of the algorithm instance.
+        as attributes of the algorithm instance. The configuration is retained
+        across data invalidation so automatic re-estimation stays valid after
+        preprocessing.
         """
-        if run_params is None:
-            run_params = FDDRunParams()
+        run_params = self._resolve_spectrum_params(run_params)
 
         Y = self.data
 
@@ -1466,3 +1515,35 @@ class SSI_MS(SSI[SSIRunParams, SSIMPEParams, SSIResult, typing.Iterable[dict]]):
         self.freq, self.Sy = fdd.SD_PreGER(
             Y, self.fs, nxseg=nxseg, method=method, pov=pov
         )
+
+    def plot_sSy_VS_mSy(
+        self,
+        order: int,
+        freqlim: typing.Optional[tuple[float, float]] = None,
+        nSv: typing.Union[int, str] = "all",
+    ) -> tuple:
+        """
+        Not available for multi-setup analysis.
+
+        The synthetic spectrum comparison relies on the state-space output matrix G,
+        which is not computed by the multi-setup identification (``SSI_multi_setup``).
+        Calling this method on an ``SSI_MS`` instance therefore raises
+        ``NotImplementedError`` instead of an opaque ``AttributeError``.
+
+        Raises
+        ------
+        NotImplementedError
+            Always, since synthetic-vs-measured spectrum comparison is not
+            implemented for multi-setup analysis.
+        """
+        raise NotImplementedError(
+            "'plot_sSy_VS_mSy' is not available for multi-setup analysis (SSI_MS): "
+            "the synthetic spectrum requires the state-space matrix 'G', which is not "
+            "computed in the multi-setup identification."
+        )
+
+
+# Type checkers keep SSI_MS as _SSIBase[MultiSetupData] so ``SSI()`` cannot
+# be inferred as multi-setup. Runtime public inheritance is restored here.
+if not typing.TYPE_CHECKING:
+    SSI_MS.__bases__ = (SSI,)

@@ -7,6 +7,134 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [UNRELEASED] - YYYY-MM-DD
 
+## [1.4.3] - 2026-09-22
+
+### Added
+
+- `MultiSetup_PoSER.merge_results()` accepts `freq_tol` and `mac_min` to tune how modes are
+  paired across setups; `MsPoserResult.setups_used` lists the setups that identified each
+  merged mode.
+- `gen.match_modes` pairs the modes of different setups by frequency and reference-sensor
+  MAC.
+
+### Fixed
+
+- PoSER merge paired modes by index, so modes identified in a different order were
+  averaged with a different physical mode; they are now paired by frequency and
+  reference-sensor MAC.
+- `merge_mode_shapes` scaled the roving sensors by the inverse Modal Scale Factor; each
+  setup is now scaled onto the reference sensors of the first setup.
+- PoSER merge failed when a mode was missing in some setups; the mode is now merged from
+  the setups that identified it, with NaN roving sensors for the others.
+- PoSER merge raised `AttributeError` for algorithms without damping (FDD); the merged
+  `Xi`/`Xi_std` are now `None`.
+
+## [1.4.2] - 2026-08-17
+
+### Changed
+
+- Algorithm and setup hierarchies now use real ``typing.Generic`` contracts (run params,
+  mpe params, result, and data) instead of the no-op ``BaseAlgorithm.__class_getitem__``.
+  Single-setup algorithms are locked to ``ndarray`` data; multi-setup PreGER algorithms
+  use ``list[dict[str, ndarray]]``. Public ``FDD`` is fully specialized (generic
+  TypeVars live on private ``_FDDBase``) so ``FDD[EFDDRunParams, ...]`` is rejected.
+  ``EFDD`` / ``FDD_MS`` are static siblings of ``FDD`` (runtime subclasses):
+  ``EFDD.mpe`` does not accept ``FDD``'s ``DF`` keyword. Shared operations
+  (``run``, ``plot_CMIF``) are :class:`FDDAlgorithm` (``nSv`` is
+  ``int | Literal["all"]``). ``EFDDRunParams``
+  subclasses ``FDDRunParams``. Factory attributes
+  (``RunParamCls`` / ``MPEParamCls`` / ``ResultCls``) and ``run()`` are typed against
+  the class TypeVars. ``BaseSetup`` is generic in its data type so ``add_algorithms``
+  rejects mismatched algorithm/setup pairs under type checkers. Runtime public
+  inheritance is unchanged (``FDD_MS`` remains a subclass of ``FDD``, etc.). Typing
+  fixtures live under ``tests/typing_fixtures/`` and are checked by
+  ``tests/unit/test_typing_generics.py`` (requires ``mypy>=1.11.2``).
+
+### Fixed
+
+- The session-scoped test fixture `cleanup_sample_data_dir` no longer unconditionally
+  deletes the cached sample data (`SAMPLE_DATA_DEFAULT_LOCAL_DIR`) after every test
+  session. Set `PYOMA2_KEEP_SAMPLE_DATA` to a truthy value ("1", "true", "yes", "on")
+  to keep the cache and avoid re-downloading the sample data, supporting offline and
+  pre-cached workflows. The default behavior (delete on teardown) is unchanged.
+- Preprocessing (`decimate_data`, `filter_data`, `detrend_data`) on `SingleSetup` and
+  `MultiSetup_PreGER` now propagates the updated data and sampling frequency (`fs`/`dt`)
+  to already-attached algorithms and invalidates previously computed results and
+  data-derived caches (SSI `freq`/`Sy`/`G`), so a subsequent run or spectrum plot
+  cannot silently reuse stale output.
+- `decimate_data` now rejects `axis != 0`. Time is stored along axis 0; a nonzero
+  axis previously changed the wrong dimension while still rewriting `fs`/`dt`/`T`.
+- `MultiSetup_PreGER.decimate_data` no longer raises `TypeError` when optional
+  `scipy.signal.decimate` keyword arguments (`n`, `ftype`, `zero_phase`, …) are passed.
+- `MultiSetup_PreGER.decimate_data` now sets `dt = 1/fs` from the *updated* sampling
+  frequency (it previously kept the pre-decimation interval).
+- `MultiSetup_PreGER.filter_data` / `detrend_data` now update `datasets` as well as
+  `data`, so plotting and chained preprocessing see the same signal.
+- `rollback()` on single/multi setups preserves attached algorithms and rebinds them
+  to the restored data (results and data-derived caches are cleared). It now applies
+  a fresh copy of the initial snapshot, so in-place mutation of live `data` /
+  `datasets` / `ref_ind` cannot corrupt a later rollback.
+- `SSI.plot_stab(spectrum=True)` reuses the last `est_spectrum` configuration after
+  data invalidation, instead of falling back to default `nxseg=1024` which can fail
+  on a shorter post-decimation record.
+- ``BaseAlgorithm.__init_subclass__`` now validates ``RunParamCls`` against
+  ``BaseRunParams`` (not bare ``BaseModel``).
+
+## [1.4.1] - 2026-06-30
+
+### Fixed
+
+- `SSI_MS.plot_sSy_VS_mSy` now raises a descriptive `NotImplementedError` instead of an
+  opaque `AttributeError: 'SSI_MS' object has no attribute 'G'`, clarifying that synthetic
+  spectrum comparison is not available for multi-setup analysis (#53).
+- `SSI.plot_stab(spectrum=True)` now re-applies `tight_layout` after overlaying the CMIF
+  spectrum (the twin y-axis was previously clipped) and returns the actual figure instead
+  of `None` (#52).
+
+## [1.4.0] - 2026-06-19
+
+### Changed
+
+- Minimum supported Python is now **3.10** (`requires-python = ">=3.10,<3.15"`); Python 3.9
+  reached end-of-life in October 2025. Ruff `target-version`, the tox env list and the CI
+  matrix were updated accordingly.
+
+### Removed
+
+- `eval_type_backport` dependency, which was only needed to run on Python 3.9.
+
+## [1.3.1] - 2026-06-13
+
+### Fixed
+
+- PyVista mode-shape animation with `save_gif=True` now closes the movie writer so the
+  GIF file is flushed and finalized on disk (affected both geo1 and geo2 animations).
+  Thanks to @francoisboureau ([#48](https://github.com/dagghe/pyOMA2/issues/48)).
+
+## [1.3.0] - 2026-05-21
+
+### Added
+
+- `requests` is now a core dependency (used by the sample-data downloader).
+- `pyoma2._optional.require` helper for importing optional-dependency modules with a
+  friendly error message.
+- Headless mode-shape data API — `get_mode_geo1_data` / `get_mode_geo2_data` on the
+  geometry-enabled setup classes, returning the new `ModeGeo1Data` / `ModeGeo2Data`
+  Pydantic models: deformed mode-shape geometry (coordinates, modal displacement,
+  deformed coordinates, displacement magnitude, connectivity) without creating a plot.
+
+### Changed
+
+- Matplotlib, PyVista, pyvistaqt, PyQt5 and VTK are now **optional** dependencies.
+  `pip install pyOMA_2` is now a headless install; install the plotting/3D stack with
+  `pip install pyOMA_2[all]` (or the narrower `[plot]` / `[3d]` extras). Calling a
+  plotting or interactive method without the matching extra raises a clear `ImportError`.
+
+## [1.2.4] - 2026-05-16
+
+### Added
+
+- Added support for Python 3.14
 
 ## [1.2.3] - 2026-03-11
 

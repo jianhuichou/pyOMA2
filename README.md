@@ -2,7 +2,7 @@
 
 ![pyoma2_logo_v2_COMPACT](https://github.com/dagghe/pyOMA2/assets/64746269/aa19bc05-d452-4749-a404-b702e6fe685d)
 
-[![python](https://img.shields.io/badge/python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg?style=flat&logo=python&logoColor=white)](https://www.python.org)
+[![python](https://img.shields.io/badge/python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue.svg?style=flat&logo=python&logoColor=white)](https://www.python.org)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit&logoColor=white)](https://github.com/pre-commit/pre-commit)
 [![Test Pyoma2](https://github.com/dagghe/pyOMA2/actions/workflows/main.yml/badge.svg?branch=main&event=push)](https://github.com/dagghe/pyOMA2/actions/workflows/main.yml)
 ![downloads](https://img.shields.io/pepy/dt/pyOMA-2)
@@ -30,19 +30,27 @@ https://pyoma.readthedocs.io/en/main/
 
 ## Quick start
 
-Install the library with pip:
+Install the core (headless) library with pip:
 
 ```shell
 pip install pyOMA-2
 ```
 
-or with conda/mamba:
+For the full desktop experience — interactive plots and 3D mode-shape visualization —
+install the optional extras:
+
+```shell
+pip install pyOMA-2[all]
+```
+
+`[plot]` adds Matplotlib plotting only, `[3d]` adds the PyVista/Qt 3D viewer, and `[all]`
+adds both. Or install with conda/mamba (full install):
 
 ```shell
 conda install pyOMA-2
 ```
 
-You'll probably need to install **tk** for the GUI on your system, here some instructions:
+If you use the interactive plotting features (the `plot` or `all` extras), you'll probably need **tk** on your system, here some instructions:
 
 Windows:
 

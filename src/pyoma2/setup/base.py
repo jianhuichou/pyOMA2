@@ -14,7 +14,9 @@ import typing
 
 import numpy as np
 from scipy.signal import decimate, detrend
+from typing_extensions import TypeVar
 
+from pyoma2.algorithms.base import MultiSetupData, SingleSetupData
 from pyoma2.functions.gen import (
     filter_data,
 )
@@ -25,8 +27,12 @@ if typing.TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Must match BaseAlgorithm's data TypeVar constraints so T_Data is a valid
+# type argument to BaseAlgorithm[..., T_Data] on add_algorithms.
+T_Data = TypeVar("T_Data", SingleSetupData, MultiSetupData, default=SingleSetupData)
 
-class BaseSetup:
+
+class BaseSetup(typing.Generic[T_Data]):
     """
     Base class for operational modal analysis (OMA) setups.
 
@@ -39,8 +45,9 @@ class BaseSetup:
     ----------
     algorithms : dict[str, BaseAlgorithm]
         Dictionary storing algorithms added to the setup, keyed by their names.
-    data : np.ndarray, optional
-        Time series data array, typically representing the system's output.
+    data : T_Data
+        Time series data for the setup. Single-setup uses a 2D ndarray; multi-setup
+        PreGER uses a list of dicts with reference/moving sensor blocks.
     fs : float, optional
         Sampling frequency of the data.
 
@@ -51,8 +58,10 @@ class BaseSetup:
     Specific functionalities are provided through its subclasses.
     """
 
-    algorithms: typing.Dict[str, BaseAlgorithm]
-    data: np.ndarray  # TODO use generic typing
+    algorithms: typing.Dict[
+        str, BaseAlgorithm[typing.Any, typing.Any, typing.Any, T_Data]
+    ]
+    data: T_Data
     fs: float  # sampling frequency
 
     def rollback(self) -> None:
@@ -65,7 +74,9 @@ class BaseSetup:
         raise NotImplementedError("Rollback method must be implemented by subclasses.")
 
     # add algorithm (method) to the set.
-    def add_algorithms(self, *algorithms: BaseAlgorithm) -> None:
+    def add_algorithms(
+        self, *algorithms: BaseAlgorithm[typing.Any, typing.Any, typing.Any, T_Data]
+    ) -> None:
         """
         Adds algorithms to the setup and configures them with data and sampling frequency.
 
@@ -73,6 +84,7 @@ class BaseSetup:
         ----------
         algorithms : variable number of BaseAlgorithm
             One or more algorithm instances to be added to the setup.
+            Each algorithm's data type parameter must match this setup's data type.
 
         Notes
         -----
@@ -83,6 +95,22 @@ class BaseSetup:
             **getattr(self, "algorithms", {}),
             **{alg.name: alg._set_data(data=self.data, fs=self.fs) for alg in algorithms},
         }
+
+    def _apply_data_to_algorithms(self) -> None:
+        """Rebind attached algorithms to this setup's current data and ``fs``.
+
+        Each algorithm's ``_set_data`` also invalidates previously computed
+        results and any data-derived caches (see
+        ``BaseAlgorithm._invalidate_data_state``). Called after preprocessing
+        and rollback.
+
+        Raises
+        ------
+        AttributeError
+            If ``algorithms`` has not been initialized on the setup.
+        """
+        for alg in self.algorithms.values():
+            alg._set_data(data=self.data, fs=self.fs)
 
     # run the whole set of algorithms (methods). METODO 1 di tutti
     def run_all(self) -> None:
@@ -171,7 +199,9 @@ class BaseSetup:
         logger.info("Getting mpe modal parameters from plot... %s", name)
         self[name].mpe_from_plot(*args, **kwargs)
 
-    def __getitem__(self, name: str) -> BaseAlgorithm:
+    def __getitem__(
+        self, name: str
+    ) -> BaseAlgorithm[typing.Any, typing.Any, typing.Any, T_Data]:
         """
         Retrieves an algorithm from the setup by its name.
 
@@ -196,8 +226,12 @@ class BaseSetup:
             raise KeyError(f"No algorithm named '{name}' exists.")
 
     def get(
-        self, name: str, default: typing.Optional[BaseAlgorithm] = None
-    ) -> typing.Optional[BaseAlgorithm]:
+        self,
+        name: str,
+        default: typing.Optional[
+            BaseAlgorithm[typing.Any, typing.Any, typing.Any, T_Data]
+        ] = None,
+    ) -> typing.Optional[BaseAlgorithm[typing.Any, typing.Any, typing.Any, T_Data]]:
         """
         Retrieves an algorithm from the setup by its name, returning a default value if not found.
 
@@ -232,7 +266,11 @@ class BaseSetup:
         q : int
             The decimation factor. Must be greater than 1.
         axis : int, optional
-            The axis along which to decimate the data. Default is 0.
+            Must be 0. Time is stored along the first dimension of setup
+            data; ``fs``, ``dt`` and duration are always derived from
+            ``shape[0]``. SciPy's ``decimate`` treats ``axis`` as the
+            time axis, so any other value would silently desynchronize
+            the metadata. Default is 0.
         **kwargs : dict, optional, will be passed to scipy.signal.decimate
             Additional keyword arguments for the scipy.signal.decimate function:
             n : int, optional
@@ -249,7 +287,8 @@ class BaseSetup:
         Raises
         ------
         ValueError
-            If the decimation factor 'q' is not greater than 1.
+            If the decimation factor 'q' is not greater than 1, or if
+            ``axis`` is not 0.
 
         Returns
         -------
@@ -261,7 +300,13 @@ class BaseSetup:
         For further information, see `scipy.signal.decimate
         <https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.decimate.html>`_.
         """
-        newdata = decimate(data, q, **kwargs)
+        axis = kwargs.pop("axis", 0)
+        if axis != 0:
+            raise ValueError(
+                "decimate_data only supports axis=0 (time along the first "
+                f"dimension); got axis={axis}."
+            )
+        newdata = decimate(data, q, axis=0, **kwargs)
         fs = fs / q
         dt = 1 / fs
         Ndat = newdata.shape[0]

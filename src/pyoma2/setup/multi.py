@@ -13,19 +13,15 @@ import copy
 import logging
 import typing
 
-import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 
-from pyoma2.algorithms.data.result import MsPoserResult
+from pyoma2._optional import require
+from pyoma2.algorithms.data.result import BaseResult, MsPoserResult
 from pyoma2.functions.gen import (
+    match_modes,
     merge_mode_shapes,
     pre_multisetup,
-)
-from pyoma2.functions.plot import (
-    STFT,
-    plt_ch_info,
-    plt_data,
 )
 from pyoma2.setup.base import BaseSetup
 from pyoma2.setup.single import SingleSetup
@@ -34,6 +30,8 @@ from pyoma2.support.geometry import (
 )
 
 if typing.TYPE_CHECKING:
+    import matplotlib.pyplot as plt
+
     from pyoma2.algorithms import BaseAlgorithm
 
 
@@ -42,6 +40,26 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 # POSER
 # =============================================================================
+
+
+def _align_modes(
+    results: typing.List[BaseResult], mode_map: np.ndarray, attr: str
+) -> typing.List[np.ndarray]:
+    """
+    Reorders the modes (last axis) of the `attr` array of each setup as the merged modes.
+
+    Modes that a setup did not identify (-1 in `mode_map`) are NaN.
+    """
+    aligned = []
+    for res, mode_ind in zip(results, mode_map, strict=True):
+        arr = np.asarray(getattr(res, attr))
+        found = mode_ind >= 0
+        arr_al = np.full(
+            arr.shape[:-1] + mode_ind.shape, np.nan, dtype=np.result_type(arr, float)
+        )
+        arr_al[..., found] = arr[..., mode_ind[found]]
+        aligned.append(arr_al)
+    return aligned
 
 
 class MultiSetup_PoSER(GeometryMixin):
@@ -191,13 +209,26 @@ class MultiSetup_PoSER(GeometryMixin):
                     )
             yield setup
 
-    def merge_results(self) -> typing.Dict[str, MsPoserResult]:
+    def merge_results(
+        self, freq_tol: float = 0.1, mac_min: float = 0.5
+    ) -> typing.Dict[str, MsPoserResult]:
         """
         Merges results from individual setups into a combined result using the PoSER method.
 
-        Groups algorithms by type across all setups and merges their results.
-        Calculates the mean and covariance of natural frequencies and damping ratios,
-        and merges mode shapes.
+        Groups algorithms by type across all setups and merges their results. The modes of
+        the setups are first paired by frequency and by MAC of the mode shapes on the
+        reference sensors (see :func:`~pyoma2.functions.gen.match_modes`), so a mode listed
+        in a different order, or identified only by some setups, is merged with the matching
+        physical mode of the setups that identified it. Natural frequencies and damping
+        ratios are averaged over those setups, and mode shapes are merged by scaling each
+        setup onto the reference sensors.
+
+        Parameters
+        ----------
+        freq_tol : float, optional
+            Maximum relative frequency difference for two modes to be paired. Default is 0.1.
+        mac_min : float, optional
+            Minimum MAC on the reference sensors for two modes to be paired. Default is 0.5.
 
         Returns
         -------
@@ -207,7 +238,8 @@ class MultiSetup_PoSER(GeometryMixin):
         Raises
         ------
         ValueError
-            If the method is called before running algorithms on the setups.
+            If the method is called before running algorithms on the setups, if
+            `freq_tol` is not positive or if `mac_min` is not between 0 and 1.
         """
         # group algorithms by type
         alg_groups: typing.Dict[str, typing.List[BaseAlgorithm]] = {}
@@ -218,27 +250,33 @@ class MultiSetup_PoSER(GeometryMixin):
         for alg_name, algs in alg_groups.items():
             alg_cl = algs[0].__class__
             logger.info("Merging %s results for %s group", alg_cl.__name__, alg_name)
-            # get the reference algorithm
-            all_fn = []
-            all_xi = []
-            all_phi = []
+            results = []
             for alg in algs:
                 logger.info("Merging %s results", alg.name)
-                all_fn.append(alg.result.Fn)
-                all_xi.append(alg.result.Xi)
-                all_phi.append(alg.result.Phi)
+                results.append(alg.result)
 
-            # Convert lists to numpy arrays
-            all_fn = np.array(all_fn)
-            all_xi = np.array(all_xi)
+            # Pair the modes of the setups that describe the same physical mode
+            mode_map = match_modes(
+                Fn_list=[res.Fn for res in results],
+                MSarr_list=[res.Phi for res in results],
+                reflist=self.ref_ind,
+                freq_tol=freq_tol,
+                mac_min=mac_min,
+            )
 
-            # Calculate mean and covariance
-            fn_mean = np.mean(all_fn, axis=0)
-            xi_mean = np.mean(all_xi, axis=0)
-
-            fn_std = np.std(all_fn, axis=0)  # / fn_mean
-            xi_std = np.std(all_xi, axis=0)  # / xi_mean
-            Phi = merge_mode_shapes(MSarr_list=all_phi, reflist=self.ref_ind)
+            # Calculate mean and standard deviation over the setups that identified each
+            # mode (NaN where a setup did not identify it)
+            all_fn = np.array(_align_modes(results, mode_map, "Fn"))
+            fn_mean = np.nanmean(all_fn, axis=0)
+            fn_std = np.nanstd(all_fn, axis=0)
+            xi_mean = xi_std = None
+            if any(getattr(res, "Xi", None) is not None for res in results):
+                all_xi = np.array(_align_modes(results, mode_map, "Xi"))
+                xi_mean = np.nanmean(all_xi, axis=0)
+                xi_std = np.nanstd(all_xi, axis=0)
+            Phi = merge_mode_shapes(
+                MSarr_list=_align_modes(results, mode_map, "Phi"), reflist=self.ref_ind
+            )
 
             if self.__result is None:
                 self.__result = {}
@@ -249,6 +287,7 @@ class MultiSetup_PoSER(GeometryMixin):
                 Fn_std=fn_std,
                 Xi=xi_mean,
                 Xi_std=xi_std,
+                setups_used=[np.flatnonzero(col >= 0).tolist() for col in mode_map.T],
             )
         return self.__result
 
@@ -258,7 +297,9 @@ class MultiSetup_PoSER(GeometryMixin):
 # =============================================================================
 
 
-class MultiSetup_PreGER(BaseSetup, GeometryMixin):
+class MultiSetup_PreGER(
+    BaseSetup[typing.List[typing.Dict[str, np.ndarray]]], GeometryMixin
+):
     """
     Class for conducting Operational Modal Analysis on multi-setup experiments using the
     Pre-Global Estimation Re-scaling (PreGER) approach.
@@ -276,8 +317,8 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
         Indices of reference sensors for each dataset, as a list of lists.
     datasets : list[npt.NDArray[np.float64]]
         The original list of datasets, each represented as a NumPy array.
-    data : npt.NDArray[np.float64]
-        Processed data after applying the PreGER method, ready for analysis.
+    data : list[dict[str, np.ndarray]]
+        Processed multi-setup data after applying the PreGER method (ref/mov blocks per setup).
     algorithms : dict[str, BaseAlgorithm]
         Dictionary storing algorithms added to the setup, keyed by their names.
     Nchs : list[int]
@@ -298,7 +339,10 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
     dt: float
     Nsetup: int
     data: typing.List[typing.Dict[str, np.ndarray]]
-    algorithms: typing.Dict[str, BaseAlgorithm]
+    algorithms: typing.Dict[
+        str,
+        "BaseAlgorithm[typing.Any, typing.Any, typing.Any, typing.List[typing.Dict[str, np.ndarray]]]",
+    ]
     Nchs: typing.List[int]
     Ndats: typing.List[int]
     Ts: typing.List[float]
@@ -322,28 +366,31 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
         datasets : typing.List[npt.NDArray[np.float64]]
             A list of datasets, each as a NumPy array.
         """
-        self.fs = fs  # sampling frequencies
-        self.ref_ind = ref_ind  # list of (list of) reference indices
-        self.datasets = datasets
+        self.algorithms: typing.Dict[str, BaseAlgorithm] = {}
+        self._store_initial_state(fs=fs, ref_ind=ref_ind, datasets=datasets)
+        self._apply_data_state(fs=fs, ref_ind=ref_ind, datasets=datasets)
 
-        self._initialize_data(fs=fs, ref_ind=ref_ind, datasets=datasets)
-
-    def _initialize_data(
+    def _store_initial_state(
         self,
         fs: float,
         ref_ind: typing.List[typing.List[int]],
         datasets: typing.List[npt.NDArray[np.float64]],
     ) -> None:
-        """
-        Pre process the data and set the initial attributes after copying the data.
-
-        This method is called internally to pre-process the data and set the initial attributes
-        """
-        # Store a copy of the initial data
+        """Snapshot the datasets and sampling frequency used by ``rollback``."""
         self._initial_fs = fs
         self._initial_ref_ind = copy.deepcopy(ref_ind)
         self._initial_datasets = copy.deepcopy(datasets)
 
+    def _apply_data_state(
+        self,
+        fs: float,
+        ref_ind: typing.List[typing.List[int]],
+        datasets: typing.List[npt.NDArray[np.float64]],
+    ) -> None:
+        """Apply the current datasets and sampling frequency to this setup."""
+        self.fs = fs
+        self.ref_ind = ref_ind
+        self.datasets = datasets
         self.dt = 1 / fs  # sampling interval
         self.Nsetup = len(ref_ind)
 
@@ -351,7 +398,6 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
         Y = pre_multisetup(datasets, ref_ind)
 
         self.data = Y
-        self.algorithms: typing.Dict[str, BaseAlgorithm] = {}  # set of algo
         Nchs = []
         Ndats = []
         Ts = []
@@ -373,16 +419,18 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
         This method reverts the `data` and `fs` attributes to their original values, effectively
         undoing any operations that modify the data, such as filtering, detrending, or decimation.
         It can be used to reset the setup to the state it was in after instantiation.
+        Attached algorithms are preserved and rebound to a fresh copy of the
+        initial snapshot; any results and data-derived caches computed on
+        preprocessed data are invalidated. Live ``datasets`` and ``ref_ind``
+        are independent of the stored snapshot, so later in-place edits
+        cannot poison rollback.
         """
-        self.fs = self._initial_fs
-        self.ref_ind = self._initial_ref_ind
-        self.datasets = self._initial_datasets
-
-        self._initialize_data(
+        self._apply_data_state(
             fs=self._initial_fs,
-            ref_ind=self._initial_ref_ind,
-            datasets=self._initial_datasets,
+            ref_ind=copy.deepcopy(self._initial_ref_ind),
+            datasets=copy.deepcopy(self._initial_datasets),
         )
+        self._apply_data_to_algorithms()
 
     # method to plot the time histories of the data channels.
     def plot_data(
@@ -435,7 +483,8 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
             )  # list of names (str) of the channnels
             unit = unit  # str label for the y-axis (unit of measurement)
             show_rms = show_rms  # wheter to show or not the rms acc in the plot
-            fig, ax = plt_data(data, fs, nc, nam, unit, show_rms)
+            plot = require("pyoma2.functions.plot", "plot")
+            fig, ax = plot.plt_data(data, fs, nc, nam, unit, show_rms)
             figs.append(fig)
             axs.append(ax)
         return figs, axs
@@ -482,7 +531,8 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
         fs = self.fs
         figs, axs = [], []
         for data in datasets:
-            fig, ax = plt_ch_info(
+            plot = require("pyoma2.functions.plot", "plot")
+            fig, ax = plot.plt_ch_info(
                 data,
                 fs,
                 ch_idx=ch_idx,
@@ -540,7 +590,8 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
         fs = self.fs
         figs, axs = [], []
         for data in datasets:
-            fig, ax = STFT(
+            plot = require("pyoma2.functions.plot", "plot")
+            fig, ax = plot.STFT(
                 data,
                 fs,
                 nxseg=nxseg,
@@ -587,30 +638,28 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
         Raises
         ------
         ValueError
-            If the decimation factor 'q' is not greater than 1.
+            If the decimation factor 'q' is not greater than 1, or if
+            ``axis`` is not 0. Time is always stored along axis 0.
 
         Notes
         -----
+        Attached algorithms are rebound to the decimated data and sampling
+        frequency. Previously computed results and data-derived caches are
+        invalidated.
+
         For further information, see `scipy.signal.decimate
         <https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.decimate.html>`_.
         """
-        n = kwargs.get("n")
-        ftype = kwargs.get("ftype", "iir")
-        axis = kwargs.get("axis", 0)
-        zero_phase = kwargs.get("zero_phase", True)
-
         newdatasets = []
         Ndats = []
         Ts = []
+        fs = self.fs
+        dt = self.dt
         for data in self.datasets:
-            newdata, _, _, Ndat, T = super()._decimate_data(
+            newdata, fs, dt, Ndat, T = super()._decimate_data(
                 data=data,
                 fs=self.fs,
                 q=q,
-                n=n,
-                ftype=ftype,
-                axis=axis,
-                zero_phase=zero_phase,
                 **kwargs,
             )
             newdatasets.append(newdata)
@@ -618,8 +667,6 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
             Ts.append(T)
 
         Y = pre_multisetup(newdatasets, self.ref_ind)
-        fs = self.fs / q
-        dt = 1 / self.fs
 
         self.datasets = newdatasets
         self.data = Y
@@ -627,6 +674,7 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
         self.dt = dt
         self.Ndats = Ndats
         self.Ts = Ts
+        self._apply_data_to_algorithms()
 
     # method to filter data
     def filter_data(
@@ -655,6 +703,10 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
 
         Notes
         -----
+        Attached algorithms are rebound to the filtered data. Previously
+        computed results and data-derived caches are invalidated. ``datasets``
+        is updated together with ``data``.
+
         For more information, see the scipy documentation for `signal.butter`
         (https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.butter.html)
         and `signal.sosfiltfilt`
@@ -672,7 +724,9 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
             newdatasets.append(newdata)
 
         Y = pre_multisetup(newdatasets, self.ref_ind)
+        self.datasets = newdatasets
         self.data = Y
+        self._apply_data_to_algorithms()
 
     # method to detrend data
     def detrend_data(
@@ -704,6 +758,10 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
 
         Notes
         -----
+        Attached algorithms are rebound to the detrended data. Previously
+        computed results and data-derived caches are invalidated. ``datasets``
+        is updated together with ``data``.
+
         For further information, see `scipy.signal.detrend
         <https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.detrend.html>`_.
         """
@@ -713,4 +771,6 @@ class MultiSetup_PreGER(BaseSetup, GeometryMixin):
             newdatasets.append(newdata)
 
         Y = pre_multisetup(newdatasets, self.ref_ind)
+        self.datasets = newdatasets
         self.data = Y
+        self._apply_data_to_algorithms()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 import typing
@@ -11,6 +12,7 @@ if typing.TYPE_CHECKING:
 
 import numpy as np
 import pytest
+
 from pyoma2.algorithms import SSI
 from pyoma2.support.utils.sample_data import (
     SAMPLE_DATA_DEFAULT_LOCAL_DIR,
@@ -218,19 +220,16 @@ sys.modules["pyvistaqt"] = unittest.mock.Mock()
 
 @pytest.fixture(autouse=True)
 def mock_imports():
-    with unittest.mock.patch(
-        "matplotlib.pyplot.figure"
-    ) as mock_figure, unittest.mock.patch(
-        "matplotlib.pyplot.show"
-    ) as mock_show, unittest.mock.patch(
-        "matplotlib.pyplot.subplots"
-    ) as subplots, unittest.mock.patch(
-        "pyoma2.support.sel_from_plot.NavigationToolbar2Tk"
-    ), unittest.mock.patch(
-        "pyoma2.support.sel_from_plot.FigureCanvasTkAgg"
-    ), unittest.mock.patch(
-        "src.pyoma2.functions.plot.plt.tight_layout"
-    ), unittest.mock.patch("tkinter.Tk"), unittest.mock.patch("tkinter.Menu"):
+    with (
+        unittest.mock.patch("matplotlib.pyplot.figure") as mock_figure,
+        unittest.mock.patch("matplotlib.pyplot.show") as mock_show,
+        unittest.mock.patch("matplotlib.pyplot.subplots") as subplots,
+        unittest.mock.patch("pyoma2.support.sel_from_plot.NavigationToolbar2Tk"),
+        unittest.mock.patch("pyoma2.support.sel_from_plot.FigureCanvasTkAgg"),
+        unittest.mock.patch("src.pyoma2.functions.plot.plt.tight_layout"),
+        unittest.mock.patch("tkinter.Tk"),
+        unittest.mock.patch("tkinter.Menu"),
+    ):
         """
         Mocks the imports for the tests.
         All mocked imports area bout GUI and plotting.
@@ -270,8 +269,21 @@ def mock_imports():
 def cleanup_sample_data_dir():
     """
     Fixture to delete the SAMPLE_DATA_DEFAULT_LOCAL_DIR after all tests have run.
+
+    Set the environment variable ``PYOMA2_KEEP_SAMPLE_DATA`` to a truthy value
+    ("1", "true", "yes", "on") to keep the cached sample data instead of deleting
+    it. This avoids re-downloading the sample data on every session and supports
+    offline / pre-cached workflows.
     """
     yield
+    # Keep the cached sample data when explicitly requested (offline workflows).
+    if os.environ.get("PYOMA2_KEEP_SAMPLE_DATA", "").lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return
     # Cleanup code to delete the directory
     if SAMPLE_DATA_DEFAULT_LOCAL_DIR.exists() and SAMPLE_DATA_DEFAULT_LOCAL_DIR.is_dir():
         shutil.rmtree(SAMPLE_DATA_DEFAULT_LOCAL_DIR)
